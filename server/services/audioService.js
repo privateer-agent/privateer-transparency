@@ -221,6 +221,14 @@ function resolveVoice(voice, model) {
   // expand it here rather than letting a bare 'jupiter' ride to Deepgram raw.
   if (model === AURA2_MODEL_ID) return resolveAura2Voice(voice);
   if (typeof model === 'string' && model.startsWith('openai/')) return voice || 'alloy';
+  // Gemini's voice names mean nothing to anyone else: Seed Audio and Fish Audio
+  // refused `Zephyr` outright, and every stock OpenAI SDK sends `alloy` whether or
+  // not the model has one. `voice` is optional on these, so send none and let the
+  // provider use its default. A voice the caller actually named still goes through.
+  if (typeof model === 'string' && !model.startsWith('google/')) {
+    if (!voice || typeof voice !== 'string' || OPENAI_TO_GEMINI_VOICE[voice.toLowerCase()]) return '';
+    return voice;
+  }
   if (!voice || typeof voice !== 'string') return DEFAULT_TTS_VOICE;
   return OPENAI_TO_GEMINI_VOICE[voice.toLowerCase()] || voice;
 }
@@ -512,7 +520,7 @@ async function synthesizeSpeech({ userId, text, voice, format, modelId, requireZ
     r = await fetch(`${OPENROUTER_BASE}/audio/speech`, {
       method: 'POST',
       headers: { ...inferenceService.orHeaders(requireZdr), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, input, voice: wireVoice, response_format: responseFormat }),
+      body: JSON.stringify({ model, input, ...(wireVoice ? { voice: wireVoice } : {}), response_format: responseFormat }),
     });
   }
   if (!r.ok) {
@@ -604,7 +612,7 @@ async function synthesizeSpeechStream({ userId, text, voice, format, modelId, re
     r = await fetch(`${OPENROUTER_BASE}/audio/speech`, {
       method: 'POST',
       headers: { ...inferenceService.orHeaders(requireZdr), 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model, input: wireText, voice: wireVoice, response_format: responseFormat }),
+      body: JSON.stringify({ model, input: wireText, ...(wireVoice ? { voice: wireVoice } : {}), response_format: responseFormat }),
     });
   }
   if (!r.ok) {

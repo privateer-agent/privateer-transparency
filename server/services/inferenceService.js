@@ -41,6 +41,7 @@ const ModelRateConfig = require('../models/modelRateConfigModel');
 const billingService = require('./billingService');
 const { getRatioParamMode, supportsTransparency, getMaxImageSize, getSupportedAspectRatios, getSupportedImageSizes, pixelSizeFor } = require('../data/imageModelCapabilities');
 const { isZdrModel } = require('../data/zdrProviders');
+const { isOfferedModel } = require('../data/modelListExclusions');
 const { safeFetch } = require('../utils/safeFetch');
 const { createPersonaGuard } = require('./personaGuard');
 const Sentry = require('@sentry/node');
@@ -672,6 +673,20 @@ function relaxReasoningHint(body) {
   return 'dropped';
 }
 
+/**
+ * A provider's content filter refusing the request — e.g. Krea's
+ * `400 "Krea blocked this request through content moderation."`. That is a
+ * decision about the prompt, not an outage: it must not count against provider
+ * health, must not page Sentry (instrument.js drops CONTENT_MODERATED), and the
+ * user still gets the provider's reason via formatImageGenErrorForUser.
+ * 4xx only — a 5xx that mentions safety is still the provider failing.
+ */
+const MODERATION_REFUSAL_RE = /\b(content[\s_-]?moderation|moderat(?:ed|ion)|content[\s_-]?polic(?:y|ies)|safety[\s_-]?(?:system|filter|check)s?|flagged|prohibited content)\b/i;
+function isModerationRefusal(status, errText) {
+  return status >= 400 && status < 500 && status !== 404 && status !== 429
+    && MODERATION_REFUSAL_RE.test(String(errText || ''));
+}
+
 async function openRouterChat(messages, modelId, options = {}) {
   const MAX_RETRIES = 3;
   const BASE_DELAY_MS = 2000;
@@ -813,12 +828,14 @@ async function openRouterChat(messages, modelId, options = {}) {
 
     // An Images-API-only model's refusal is a routing answer, not an outage —
     // generateImage reroutes it to /images, so it must not count against health.
-    if (!/cannot be used with the chat\/completions endpoint/i.test(errText)) {
+    const moderated = isModerationRefusal(res.status, errText);
+    if (!moderated && !/cannot be used with the chat\/completions endpoint/i.test(errText)) {
       providerHealth.recordFailure(useZdrKey ? 'openrouter_zdr' : 'openrouter', {
         status: res.status, message: errText, kind: options.modalities ? 'imageGen' : 'inference'
       });
     }
     const err = new Error(`Upstream inference error ${res.status}: ${errText}`);
+    if (moderated) err.code = 'CONTENT_MODERATED';
     if (res.status === 429) err.statusCode = 429;
     if (res.status === 404 || res.status === 503 || res.status >= 500) {
       err.code = 'PROVIDER_UNAVAILABLE';
@@ -870,6 +887,10 @@ const RETIRED_MODEL_ALIASES = {
   // vision picker stays sound after the rewrite.
   'tinfoil/glm-5-2': 'tinfoil/glm-5-3',
   'tinfoil/kimi-k2-6': 'tinfoil/kimi-k3',
+  // Still on OpenRouter's list, but OpenAI answers "The model 'gpt-image-1' does
+  // not exist" (2026-11-09). The mini takes exactly the same ratios and sizes, so
+  // a healed pick can't be offered an option its new model refuses.
+  'openai/gpt-image-1': 'openai/gpt-image-1-mini',
 };
 
 /**
@@ -1393,12 +1414,16 @@ async function generateImageViaImagesEndpoint(normalizedParts, modelId, options,
       await new Promise((resolve) => setTimeout(resolve, delay));
       continue;
     }
-    providerHealth.recordFailure(useZdrKey ? 'openrouter_zdr' : 'openrouter', {
-      status: res.status, message: errText, kind: 'imageGen',
-    });
+    const moderated = isModerationRefusal(res.status, errText);
+    if (!moderated) {
+      providerHealth.recordFailure(useZdrKey ? 'openrouter_zdr' : 'openrouter', {
+        status: res.status, message: errText, kind: 'imageGen',
+      });
+    }
     const err = new Error(`Upstream inference error ${res.status}: ${errText}`);
     err.modelId = modelId;
     err.statusCode = res.status;
+    if (moderated) err.code = 'CONTENT_MODERATED';
     if (res.status === 404 || res.status >= 500) {
       err.code = 'PROVIDER_UNAVAILABLE';
       err.upstreamBody = errText.slice(0, 500);
@@ -1612,6 +1637,8 @@ async function getVideoModelRuntimeCaps(modelId) {
   }
 }
 
+const ALWAYS_AUDIO_REFUSAL = /generate_audio cannot be set to false/i;
+
 /**
  * Submit a video generation job to OpenRouter.
  *
@@ -1625,11 +1652,22 @@ async function getVideoModelRuntimeCaps(modelId) {
 async function submitVideoGeneration(prompt, options = {}) {
   const modelId = options.modelId || process.env.DEFAULT_VIDEO_GEN_MODEL || process.env.DEFAULT_VIDEO_MODEL || 'kwaivgi/kling-v3.0-std';
 
+  // Never leave resolution to the provider. An unset one rendered at a default
+  // nobody here can see, so the hold had to guess at its price; now it is the
+  // same definite value reservationService.estimateVideoCostUsd prices
+  // (videoSkuPricing.defaultVideoResolution — 720p where offered; see there for
+  // the quality reasoning). Null for a model the catalog lists no resolutions
+  // for, which keeps today's behaviour: no field sent.
+  const defaultedResolution = options.resolution
+    ? null
+    : require('./videoSkuPricing').defaultVideoResolution(modelId);
+  const resolution = options.resolution || defaultedResolution;
+
   const body = {
     model: modelId,
     prompt,
     ...(options.duration ? { duration: options.duration } : {}),
-    ...(options.resolution ? { resolution: options.resolution } : {}),
+    ...(resolution ? { resolution } : {}),
     ...(options.aspect_ratio ? { aspect_ratio: options.aspect_ratio } : { aspect_ratio: '16:9' }),
     ...(options.generate_audio !== undefined ? { generate_audio: options.generate_audio } : { generate_audio: true }),
     ...(options.style ? { style: options.style } : {}),
@@ -1685,14 +1723,41 @@ async function submitVideoGeneration(prompt, options = {}) {
   // (video jobs are account-scoped — the other key would 404).
   const useZdrKey = await resolveUseZdrKey({ requireZdr: options.requireZdr, modelId, isMediaAction: true });
 
-  const res = await fetch(`${OPENROUTER_BASE}/videos`, orFetchInit({
+  const post = () => fetch(`${OPENROUTER_BASE}/videos`, orFetchInit({
     method: 'POST',
     headers: orHeaders(useZdrKey),
     body: JSON.stringify(body)
   }));
 
+  let res = await post();
+  let errText = res.ok ? '' : await res.text();
+
+  // Some models always render sound and answer 400 when told not to, and OpenRouter's
+  // catalog can't identify them: its `generate_audio` field is true on one of the two
+  // we measured and false on the other. A refused submit isn't billed, and neither
+  // model prices sound separately, so resubmitting can't change the charge.
+  if (res.status === 400 && body.generate_audio === false && ALWAYS_AUDIO_REFUSAL.test(errText)) {
+    logger.debug('[submitVideoGeneration] model always renders audio; resubmitting with it on', { modelId });
+    body.generate_audio = true;
+    res = await post();
+    errText = res.ok ? '' : await res.text();
+  }
+
+  // A resolution WE filled in (the caller sent none) that the provider refuses
+  // must not cost the caller their clip: resubmit without it, which is exactly
+  // the request they made. A refused submit isn't billed. The hold was priced
+  // at the defaulted resolution, so the bill may now differ from it — settle
+  // covers that either way, and it is logged so the default can be fixed.
+  if (res.status === 400 && defaultedResolution && body.resolution && /resolution/i.test(errText)) {
+    logger.warn('[submitVideoGeneration] provider refused the defaulted resolution; resubmitting without it', {
+      modelId, resolution: body.resolution,
+    });
+    delete body.resolution;
+    res = await post();
+    errText = res.ok ? '' : await res.text();
+  }
+
   if (!res.ok) {
-    const errText = await res.text();
     if (process.env.NODE_ENV !== 'production') {
       const safeBody = { ...body };
       const redactUrls = arr => arr.map(f => ({
@@ -1716,6 +1781,10 @@ async function submitVideoGeneration(prompt, options = {}) {
     pollingUrl: data.polling_url || `${OPENROUTER_BASE}/videos/${data.id}`,
     status: data.status || 'pending',
     usedZdrKey: useZdrKey,
+    // What was actually sent, so a caller that prices AFTER submitting
+    // (openaiMediaHandler) prices this request rather than re-deriving it.
+    modelId,
+    resolution: body.resolution || null,
   };
 }
 
@@ -2011,7 +2080,9 @@ async function listEnabledModels() {
     }
   }
 
-  const models = [...catalog.values()].sort((a, b) => a.modelId.localeCompare(b.modelId));
+  const models = [...catalog.values()]
+    .filter((m) => isOfferedModel(m.modelId))
+    .sort((a, b) => a.modelId.localeCompare(b.modelId));
   if (models.length > 0) return models;
 
   // Nothing reachable (cold-start upstream outage + empty DB) — keep the account
@@ -2844,7 +2915,7 @@ async function extractMemoryCandidates({ userMessage, aiResponse, existingMemori
   }
 }
 
-module.exports = { generateText, generateTextStream, proxyChatCompletion, proxyRequestBounds, withProxyPromptCacheHints, estimateTokens, calcOpenRouterCost, fetchOpenRouterCost, fetchOpenRouterUsage, calcInferenceCost, priceUsage, usageFacts, applyReportedCost, calcImageGenCost, generateImage, submitVideoGeneration, getVideoModelRuntimeCaps, pollVideoGeneration, downloadVideoBuffer, listEnabledModels, listSubscriptionCatalog, formatImageGenErrorForUser, formatVideoGenErrorForUser, formatVideoJobFailureForUser, isInvalidImageError, ensureModelRateConfig, isVideoInputModel, isImageInputModel, selectRelevantMemories, extractMemoryCandidates, parseMemoryCandidates, MEMORY_EXTRACT_SYSTEM, MEMORY_PROMPT_CHAR_BUDGET, windowHistory, orHeaders, resolveUseZdrKey,
+module.exports = { generateText, generateTextStream, proxyChatCompletion, proxyRequestBounds, withProxyPromptCacheHints, estimateTokens, calcOpenRouterCost, fetchOpenRouterCost, fetchOpenRouterUsage, calcInferenceCost, priceUsage, usageFacts, applyReportedCost, calcImageGenCost, generateImage, submitVideoGeneration, getVideoModelRuntimeCaps, pollVideoGeneration, downloadVideoBuffer, listEnabledModels, listSubscriptionCatalog, formatImageGenErrorForUser, formatVideoGenErrorForUser, isModerationRefusal, formatVideoJobFailureForUser, isInvalidImageError, ensureModelRateConfig, isVideoInputModel, isImageInputModel, selectRelevantMemories, extractMemoryCandidates, parseMemoryCandidates, MEMORY_EXTRACT_SYSTEM, MEMORY_PROMPT_CHAR_BUDGET, windowHistory, orHeaders, resolveUseZdrKey,
   // Shared formatting helpers reused by nearAiService (OpenAI-compatible NEAR path).
   NO_TABLES_DIRECTIVE, withNoTables, convertTablesToBullets, createStreamingTableConverter,
   // og:image enrichment for source cards — also applied to the Brave web-search path.

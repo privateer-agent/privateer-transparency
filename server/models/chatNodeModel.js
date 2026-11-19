@@ -73,8 +73,8 @@ const chatNodeSchema = new mongoose.Schema(
     encryptedResearchTrail: { type: String, default: null },
     // E2EE: encrypted Visual-mode media ({images:[],videos:[]}) — see chatModel.
     encryptedMedia: { type: String, default: null },
-    // E2EE: encrypted live weather snapshot (open-meteo) attached to weather-intent
-    // assistant responses. Decrypts to the WeatherData JSON shape consumed by WeatherCard.
+    // E2EE: encrypted live weather snapshot (open-meteo) from weather-intent responses.
+    // Legacy: no longer written or read by current clients; kept for existing rows.
     encryptedWeatherData: { type: String, default: null },
     // Note nodes: encrypted markdown body (user-authored content, no AI inference)
     encryptedNoteBody: { type: String, default: null },

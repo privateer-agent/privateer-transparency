@@ -28,6 +28,7 @@ import { installLegacyLocalDataAdoption } from './internal/legacyLocalData';
 import { resolveLocalVaultEpoch } from './internal/localVaultEpoch';
 import { Sentry } from './sentryService';
 import { sessionDeviceMeta } from '../utils/sessionDevice';
+import { afterBootSettles } from '../utils/afterBootSettles';
 
 const API_BASE_URL = getServerUrl();
 
@@ -138,7 +139,9 @@ class AuthService {
   // Fire-and-forget publish; no-ops until both key and token are present.
   private trySyncOutboxKey(): void {
     if (!this.accessToken) return;
-    void syncOutboxPublicKey(this.makeAuthenticatedRequest.bind(this));
+    afterBootSettles(() => {
+      void syncOutboxPublicKey(this.makeAuthenticatedRequest.bind(this));
+    });
   }
 
   // ---------------------------------------------------------------------------

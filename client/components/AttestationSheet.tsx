@@ -173,7 +173,7 @@ const styles = (theme: any, ambientSurface: string, ambientScrim: string) =>
     card: {
       width: '100%',
       maxWidth: 460,
-      borderRadius: 16,
+      borderRadius: theme.radius(16),
       padding: 18,
       // Ambient-tinted surface so the dialog sits in the chosen wash rather than
       // reading as a flat neutral box over it. (`off` = the neutral theme value.)
@@ -189,7 +189,7 @@ const styles = (theme: any, ambientSurface: string, ambientScrim: string) =>
     bullets: { gap: 8, marginBottom: 6 },
     checkRow: { flexDirection: 'row', alignItems: 'center', gap: 8 },
     checkLabel: { fontSize: 13, flex: 1 },
-    reportBox: { marginTop: 14, padding: 12, borderRadius: 10, borderWidth: StyleSheet.hairlineWidth, gap: 8 },
+    reportBox: { marginTop: 14, padding: 12, borderRadius: theme.radius(10), borderWidth: StyleSheet.hairlineWidth, gap: 8 },
     reportTitle: { fontSize: 13, fontWeight: '700', marginBottom: 2 },
     meta: { fontSize: 11, fontFamily: 'monospace' },
     error: { fontSize: 13, marginTop: 12 },

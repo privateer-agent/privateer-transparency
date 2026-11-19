@@ -87,7 +87,7 @@ const chatSchema = new mongoose.Schema(
       // client would lose its sources row if the shape changed underneath it.
       encryptedMedia: { type: String, default: null },
       // E2EE: encrypted live weather snapshot (open-meteo) attached to assistant responses.
-      // Decrypts to the WeatherData JSON shape consumed by WeatherCard.
+      // Legacy: no longer written or read by current clients; kept for existing rows.
       encryptedWeatherData: { type: String, default: null },
       // E2EE: encrypted JSON snapshot of the user's image/video generation selections at send time.
       encryptedGenerationOptions: { type: String, default: null },

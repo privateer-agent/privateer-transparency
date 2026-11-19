@@ -47,6 +47,8 @@ const {
   fal3dPriceRangeUsd, axisEntries, axisIsPriced,
   buildFal3dInput, fal3dOutputUrl, fal3dMime,
 } = require('../data/fal3dModels');
+const { isOfferedModel } = require('../data/modelListExclusions');
+const { falErrorFor, falJobFailureMessage, MODEL_3D_ERROR_CODES } = require('../utils/falErrors');
 const ApiMediaJob = require('../models/apiMediaJobModel');
 const { claimJobDelivery } = require('./mediaJobClaim');
 const ApiMediaArtifact = require('../models/apiMediaArtifactModel');
@@ -225,7 +227,16 @@ async function handleVideoSubmit(req, res) {
 
     // Hold the estimated cost now; settle against the provider's actual usage on
     // completion. If the caller can't cover the estimate, fail before we track.
-    const estimate = reservationService.estimateVideoCostUsd({ modelId, durationSec, resolution, generateAudio, markup: billingService.apiMarkupFactor() });
+    // Priced on what the submit SENT: the model it resolved (a bare /v1 call names
+    // none, and an undefined id would price at the premium fallback) and the
+    // resolution it filled in when the caller gave none.
+    const estimate = reservationService.estimateVideoCostUsd({
+      modelId: submit.modelId || modelId,
+      durationSec,
+      resolution: submit.resolution || resolution,
+      generateAudio,
+      markup: billingService.apiMarkupFactor(),
+    });
     try {
       await reservationService.reserveUsd(userId, estimate.chargeUsd, {
         kind: 'videoGen', refKey, meta: { modelId, source: 'api' }, estimatorVersion: estimate.estimatorVersion,
@@ -290,16 +301,18 @@ async function handleVideoStatus(req, res) {
         'ai_generated', String(userId), 'api/videos/'
       );
 
-      // Settle billing from the provider's reported cost (fallback flat). Reached
-      // only by the poll that holds the claim, which is the point of the claim.
+      // Settle billing from the provider's reported cost, or the hold when it gave
+      // none. Reached only by the poll that holds the claim, which is the point of it.
       {
-        const providerCostUsd = Number(poll?.usage?.cost ?? poll?.usage?.total_cost) || 0.5;
+        const { providerCostUsd, estimatedUsage } = await reservationService.videoCostFromPoll(poll?.usage, {
+          refKey: job.reservationRefKey, markup: billingService.apiMarkupFactor(), modelId: job.model,
+        });
         const chargeUsd = videoChargeUsd(providerCostUsd);
         try {
-          await reservationService.settleReservation(job.reservationRefKey, chargeUsd, { providerCostUsd, model: job.model || 'video-generation', kind: 'videoGen', origin: 'api' });
+          await reservationService.settleReservation(job.reservationRefKey, chargeUsd, { providerCostUsd, estimatedUsage, model: job.model || 'video-generation', kind: 'videoGen', origin: 'api' });
         } catch (e) {
           if (e?.code === 'RESERVATION_NOT_FOUND') {
-            await billingService.chargeUsd(userId, chargeUsd, { model: job.model || 'video-generation', providerCostUsd, kind: 'videoGen', origin: 'api' }).catch(() => {});
+            await billingService.chargeUsd(userId, chargeUsd, { model: job.model || 'video-generation', providerCostUsd, estimatedUsage, kind: 'videoGen', origin: 'api' }).catch(() => {});
           } else {
             logger.warn('[v1 video] settle failed', e.message);
           }
@@ -414,7 +427,7 @@ async function handleModel3dCatalog(req, res) {
     const allowNonZdrMedia = await resolveAllowNonZdrMedia(req.userId, undefined);
 
     const data = [];
-    for (const id of fal3dModelIds()) {
+    for (const id of fal3dModelIds().filter(isOfferedModel)) {
       const row = fal3dModel(id);
       const range = fal3dPriceRangeUsd(id);
       // Reported per row rather than as one flag on the response: it is the
@@ -730,8 +743,9 @@ async function handleModel3dStatus(req, res) {
 
     if (poll.status === 'failed') {
       await reservationService.releaseReservation(job.reservationRefKey, 'model3d-failed').catch(() => {});
-      await ApiMediaJob.updateOne({ jobId, userId }, { status: 'failed', error: String(poll.message || '').slice(0, 500) });
-      return res.json({ id: jobId, object: 'model3d.job', status: 'failed', error: { message: poll.message || '3D generation failed.' } });
+      const message = falJobFailureMessage(poll.message, { op: 'v1 model3d', modelId: job.model, fallback: '3D generation failed.' });
+      await ApiMediaJob.updateOne({ jobId, userId }, { status: 'failed', error: message });
+      return res.json({ id: jobId, object: 'model3d.job', status: 'failed', error: { message } });
     }
 
     if (job.status === 'queued' && poll.status === 'processing') {
@@ -751,8 +765,10 @@ async function handleModel3dStatus(req, res) {
 }
 
 function sendError(res, err, op) {
-  const status = err.statusCode || 500;
-  const code = err.code || 'INFERENCE_ERROR';
+  // Only the 3D routes in this file reach fal, and its error codes name it.
+  const falErr = falErrorFor(err, { op, ...MODEL_3D_ERROR_CODES });
+  const status = falErr?.status || err.statusCode || 500;
+  const code = falErr?.code || err.code || 'INFERENCE_ERROR';
   if (status >= 500) {
     Sentry.captureException(err, { tags: { op } });
     logger.error(`[v1 ${op}]`, err.message);

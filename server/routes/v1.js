@@ -650,7 +650,18 @@ router.post(
   }
 );
 
+// Speech and sound effects can land on fal. Music translates at its own route.
+const FAL_ERROR_CODES = {
+  audio_speech: { unavailable: 'TTS_UNAVAILABLE', timeout: 'TTS_TIMEOUT', failed: 'TTS_FAILED' },
+  audio_sfx: { unavailable: 'SFX_UNAVAILABLE', timeout: 'SFX_TIMEOUT', failed: 'SFX_FAILED' },
+};
+
 function sendMediaError(res, err, op) {
+  const falErr = FAL_ERROR_CODES[op] ? falErrorFor(err, { op, ...FAL_ERROR_CODES[op] }) : null;
+  if (falErr) {
+    err.statusCode = falErr.status;
+    err.code = falErr.code;
+  }
   // ZDR_MEDIA_BLOCKED already carries statusCode 403 from assertMediaModelAllowed,
   // so it flows through as a 403 with its own actionable message rather than
   // being flattened into a 500.

@@ -41,9 +41,12 @@
 const logger = require('../utils/logger');
 const Sentry = require('@sentry/node');
 const inferenceService = require('./inferenceService');
+const analyticsService = require('./analyticsService');
+const anonBudget = require('./anonBudgetService');
 const billingService = require('./billingService');
 const { resolveUserModelId, resolveRequireZdr } = require('../controllers/chatController');
 const heldCompletionStore = require('./heldCompletionStore');
+const { seesProviderCost, stripUsageCost, createCostRedactor } = require('./providerCostVisibility');
 
 /**
  * Apply a surface's billing policy to a provider cost.
@@ -236,6 +239,7 @@ async function settleUsage({ reported, genId, requireZdr, modelId, body, complet
 // isn't charged is free inference, so every un-billed path here is made
 // OBSERVABLE (Sentry + log) rather than returning silently — never invisible.
 async function billCompletion(userId, modelId, usage, ctx = {}) {
+  if (ctx.guest) return recordGuestSpend(modelId, usage, ctx);
   const kind = ctx.kind || 'agent_cli';
   const inputTokens = usage?.prompt_tokens || 0;
   const outputTokens = usage?.completion_tokens || 0;
@@ -319,6 +323,26 @@ async function billCompletion(userId, modelId, usage, ctx = {}) {
  * middleware. opts.kind selects the billing policy and surface attribution
  * ('agent_cli' | 'api' | 'app_tools').
  */
+// Guest turns have no one to bill, so their provider cost goes to the guest budget that
+// routes/guest.js checks. Never throws, for the same reason billCompletion doesn't.
+async function recordGuestSpend(modelId, usage, ctx = {}) {
+  try {
+    const { providerCostUsd } = await inferenceService.priceUsage(modelId, {
+      inputTokens: usage?.prompt_tokens || 0,
+      outputTokens: usage?.completion_tokens || 0,
+      ...inferenceService.usageFacts(usage),
+      estimated: !!ctx.estimatedUsage,
+    });
+    if (providerCostUsd > 0) {
+      analyticsService.trackSpendUsd('guest_spend_usd', providerCostUsd);
+      await anonBudget.recordSpend('guest', providerCostUsd);
+    }
+  } catch (err) {
+    logger.error('Guest agent spend not recorded:', err.message);
+    Sentry.captureException(err, { tags: { op: 'guest_agent_spend' } });
+  }
+}
+
 async function handleChatCompletion(req, res, opts = {}) {
   const kind = opts.kind || 'agent_cli';
   const userId = req.userId;
@@ -330,12 +354,17 @@ async function handleChatCompletion(req, res, opts = {}) {
 
   try {
     // body.model → user DB pref → default; then strict-ZDR resolution (default on).
-    const modelId = await resolveUserModelId(userId, body.model);
-    const requireZdr = await resolveRequireZdr(userId, body.requireZdr);
+    // A guest has no account to resolve against: the route has already pinned the model.
+    const requestedModelId = opts.guest ? body.model : await resolveUserModelId(userId, body.model);
+    // Retired ids live on in saved prefs and shipped CLIs, and this path reaches the
+    // provider without passing through the app chat's own alias step.
+    const aliases = inferenceService.RETIRED_MODEL_ALIASES;
+    const modelId = Object.hasOwn(aliases, requestedModelId ?? '') ? aliases[requestedModelId] : requestedModelId;
+    const requireZdr = opts.guest ? true : await resolveRequireZdr(userId, body.requireZdr);
 
     // Sized to THIS request, not a flat floor. Must run after the model is
     // resolved (the price depends on it) and before anything is dispatched.
-    if (await refuseIfUnaffordable(req, res, { userId, modelId, kind, body })) return;
+    if (!opts.guest && await refuseIfUnaffordable(req, res, { userId, modelId, kind, body })) return;
 
     const { response, modelId: effectiveModelId } = await inferenceService.proxyChatCompletion(
       { ...body, model: modelId },
@@ -359,9 +388,9 @@ async function handleChatCompletion(req, res, opts = {}) {
         body, completionChars: null, userId, kind, aborted: false,
       });
       await billCompletion(userId, effectiveModelId, settled.usage, {
-        stream: false, kind, estimatedUsage: settled.estimated, genId: json?.id,
+        guest: !!opts.guest, stream: false, kind, estimatedUsage: settled.estimated, genId: json?.id,
       });
-      return res.json(json);
+      return res.json(seesProviderCost(req.user) ? json : stripUsageCost(json));
     }
 
     // Streaming: pipe raw SSE bytes through while scanning for the usage chunk.
@@ -398,6 +427,9 @@ async function handleChatCompletion(req, res, opts = {}) {
     let heldOverflow = false;
     let clientGone = false;
     let lastCancelCheck = 0;
+    // Only what the client receives is cleaned: the usage tee below reads the raw
+    // `value`, so billing still sees the provider's reported cost.
+    const costRedactor = seesProviderCost(req.user) ? null : createCostRedactor();
     res.on('close', () => {
       if (res.writableFinished) return;
       clientGone = true;
@@ -409,12 +441,13 @@ async function handleChatCompletion(req, res, opts = {}) {
       const { done, value } = await reader.read();
       if (done || aborted) break;
       const chunk = Buffer.from(value);
+      const outgoing = costRedactor ? costRedactor.push(chunk) : chunk;
       if (held && !heldOverflow) {
-        heldBytes += chunk.length;
+        heldBytes += outgoing.length;
         if (heldBytes > heldCompletionStore.HELD_COMPLETION_MAX_BYTES) heldOverflow = true;
-        else held.push(chunk);
+        else held.push(outgoing);
       }
-      if (!clientGone) res.write(chunk);
+      if (!clientGone && outgoing.length) res.write(outgoing);
       // A hold that outgrew its cap has nothing to give back: stop paying for it.
       if (clientGone && heldOverflow) { aborted = true; break; }
       // The user pressed Stop (the client's DELETE marks it): stop generating.
@@ -442,6 +475,11 @@ async function handleChatCompletion(req, res, opts = {}) {
     }
 
     if (aborted) { try { await reader.cancel(); } catch (_) {} }
+    const tail = costRedactor?.flush();
+    if (tail?.length) {
+      if (held && !heldOverflow) held.push(tail);
+      if (!clientGone) res.write(tail);
+    }
     if (!clientGone) res.end();
     if (holdMode && clientGone) {
       if (!aborted && !heldOverflow) await heldCompletionStore.stashComplete(userId, holdRequestId, Buffer.concat(held));
@@ -459,7 +497,7 @@ async function handleChatCompletion(req, res, opts = {}) {
       body, completionChars, userId, kind, aborted,
     });
     await billCompletion(userId, effectiveModelId, settled.usage, {
-      stream: true, aborted, kind, estimatedUsage: settled.estimated, genId, completionChars,
+      guest: !!opts.guest, stream: true, aborted, kind, estimatedUsage: settled.estimated, genId, completionChars,
     });
   } catch (err) {
     const status = err.statusCode || 500;
