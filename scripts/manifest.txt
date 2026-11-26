@@ -50,6 +50,7 @@ server/services/openaiMediaHandler.js
 server/services/openaiProxyHandler.js
 server/services/sessionRevocation.js
 server/services/tinfoilService.js
+server/services/zdrRoutingError.js
 server/utils/shareCargoValidation.js
 
 # ── Voice + read-aloud ────────────────────────────────────────────────────────

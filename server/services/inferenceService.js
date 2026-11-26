@@ -2495,6 +2495,9 @@ async function proxyChatCompletion(openaiBody, { requireZdr = true } = {}) {
   // resolved model, (when streaming) usage accounting so we can bill, and the
   // completion ceiling that keeps a single turn's cost bounded.
   const body = { ...openaiBody, model: effectiveModelId };
+  // `requireZdr` is OUR request field (resolveRequireZdr reads it; the Agent CLI
+  // sends `false` for a session-scoped non-ZDR opt-in). It is not OpenRouter's.
+  delete body.requireZdr;
   if (body.stream) {
     body.stream_options = { ...(body.stream_options || {}), include_usage: true };
   }

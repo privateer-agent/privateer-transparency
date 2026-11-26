@@ -46,6 +46,7 @@ const anonBudget = require('./anonBudgetService');
 const billingService = require('./billingService');
 const { resolveUserModelId, resolveRequireZdr } = require('../controllers/chatController');
 const heldCompletionStore = require('./heldCompletionStore');
+const zdrRouting = require('./zdrRoutingError');
 const { seesProviderCost, stripUsageCost, createCostRedactor } = require('./providerCostVisibility');
 
 /**
@@ -366,8 +367,10 @@ async function handleChatCompletion(req, res, opts = {}) {
     // resolved (the price depends on it) and before anything is dispatched.
     if (!opts.guest && await refuseIfUnaffordable(req, res, { userId, modelId, kind, body })) return;
 
+    // `requireZdr` is consumed above; it is not a provider field (NEAR/Tinfoil get the body as-is).
+    const { requireZdr: _ownField, ...providerBody } = body;
     const { response, modelId: effectiveModelId } = await inferenceService.proxyChatCompletion(
-      { ...body, model: modelId },
+      { ...providerBody, model: modelId },
       { requireZdr }
     );
 
@@ -375,6 +378,13 @@ async function handleChatCompletion(req, res, opts = {}) {
     // OpenAI-shaped { error } body the AI SDK understands).
     if (!response.ok) {
       const errText = await response.text();
+      // Require ZDR + a model with no ZDR endpoint: OpenRouter's body points at
+      // OUR OpenRouter privacy settings, which the caller can't change. Answer
+      // with a typed code + ZDR models this account can use (zdrRoutingError.js).
+      if (requireZdr && zdrRouting.isZdrPolicyMiss(response.status, errText)) {
+        const alternatives = await zdrRouting.zdrAlternativesFor(effectiveModelId);
+        return res.status(404).json(zdrRouting.zdrNoEndpointBody(effectiveModelId, alternatives));
+      }
       res.status(response.status).type(response.headers.get('content-type') || 'application/json');
       return res.send(errText);
     }
