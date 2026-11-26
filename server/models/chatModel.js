@@ -250,7 +250,13 @@ const chatSchema = new mongoose.Schema(
     // conversation's id — the plain id would let anyone holding that service's
     // records confirm which of their conversations an account brought here.
     importedFrom: { type: String, enum: ['chatgpt', 'claude'], default: undefined },
-    importKey: { type: String, default: undefined }
+    importKey: { type: String, default: undefined },
+    // The random per-turn id of the send that CREATED this chat (generation
+    // holds, services/generationHold.js). A brand-new chat is created at the same
+    // moment its first request leaves, so that request cannot name the chat; this
+    // is how a held image from that turn finds its way back here instead of only
+    // to the Library. Opaque and random — says nothing about the content.
+    generationTurnId: { type: String, default: undefined }
   },
   { 
     timestamps: true 
@@ -270,6 +276,10 @@ chatSchema.index({ userId: 1, 'messages.videoAttachments.storageRef': 1 });
 // One live chat per imported conversation. Partial on isActive so deleting an
 // imported chat and importing again brings it back rather than reporting it as
 // already there.
+chatSchema.index(
+  { userId: 1, generationTurnId: 1 },
+  { partialFilterExpression: { generationTurnId: { $type: 'string' } } }
+);
 chatSchema.index(
   { userId: 1, importKey: 1 },
   { unique: true, partialFilterExpression: { importKey: { $type: 'string' }, isActive: true } }
@@ -320,7 +330,7 @@ chatSchema.pre('updateMany', fenceUpdatePlaintext);
 // Static method to create a new chat. E2EE: callers must supply
 // `encryptedTitle` (or omit a title entirely) — the server no longer derives
 // a plaintext title from message content.
-chatSchema.statics.createChat = async function(userId, firstMessage, projectId = null) {
+chatSchema.statics.createChat = async function(userId, firstMessage, projectId = null, extra = {}) {
   const chatDoc = {
     userId,
     messages: [firstMessage],
@@ -329,6 +339,7 @@ chatSchema.statics.createChat = async function(userId, firstMessage, projectId =
     lastActivity: new Date(),
     projectId: projectId || null
   };
+  if (extra.generationTurnId) chatDoc.generationTurnId = extra.generationTurnId;
   if (firstMessage.encryptedTitle) chatDoc.encryptedTitle = firstMessage.encryptedTitle;
 
   const chat = await this.create(chatDoc);

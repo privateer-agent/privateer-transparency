@@ -40,6 +40,7 @@ const { isFalAudioModel } = require('../data/falModels');
 // The voice picker's audition clips: identical for every account, so they are
 // synthesized once and cached globally rather than re-bought on every tap.
 const voicePreviewStore = require('../services/voicePreviewStore');
+const generationHold = require('../services/generationHold');
 const { t, SUPPORTED } = require('../i18n');
 // Translating a fal outage into this router's own MUSIC_*/TTS_*/SFX_* codes.
 // Shared with the developer API (routes/v1.js), which owes callers the same
@@ -168,7 +169,16 @@ router.post('/speech', authenticate, async (req, res) => {
     const { buffer, mimeType, model, voice: wireVoice } = await audioService.synthesizeSpeech({
       userId: req.user._id, text, voice, format, modelId: ttsModelId, requireZdr,
     });
-    return res.json({ audioBase64: buffer.toString('base64'), mimeType, model, voice: wireVoice });
+    // Held like /music — only when the request opted in (the Audio studio filing
+    // a reading; read-aloud never sends a turn id, so it is never held).
+    const [holdId] = await generationHold.holdResults(req.user._id, 'audio', [{
+      buffer, mimeType, prompt: text, model, intent: 'speech', voice: wireVoice,
+    }], {
+      clientGone: generationHold.isClientGone(req, res),
+      turnId: req.body?.generationTurnId,
+      holdKey: req.body?.generationHoldKey,
+    });
+    return res.json({ audioBase64: buffer.toString('base64'), mimeType, model, voice: wireVoice, ...(holdId ? { holdId } : {}) });
   } catch (err) {
     if (err?.code === 'TEXT_REQUIRED') return res.status(400).json({ message: req.t('errors.textRequired') });
     if (err?.code === 'TTS_FAILED') return res.status(502).json({ message: req.t('errors.ttsFailed'), code: 'TTS_FAILED' });
@@ -363,10 +373,21 @@ router.post('/music', authenticate, requireDailyCap('musicGen'), musicBalanceGat
     // a hint. `requestedSeconds` carries the ask alongside it so the composer can
     // say when the two disagree instead of relabelling the user's choice. Both
     // are absent for a Lyria SKU, which *is* its length and takes no duration.
+    // Billed — seal a copy for an app that is gone by the time this answers
+    // (services/generationHold.js). Only when the request opted in with a turn id.
+    const [holdId] = await generationHold.holdResults(req.user._id, 'audio', [{
+      buffer, mimeType, prompt, model, intent: 'music', durationSeconds,
+      title: req.body?.generationHoldTitle,
+    }], {
+      clientGone: generationHold.isClientGone(req, res),
+      turnId: req.body?.generationTurnId,
+      holdKey: req.body?.generationHoldKey,
+    });
     return res.json({
       audioBase64: buffer.toString('base64'), mimeType, model,
       ...(durationSeconds ? { durationSeconds } : {}),
       ...(requestedSeconds ? { requestedSeconds } : {}),
+      ...(holdId ? { holdId } : {}),
     });
   } catch (err) {
     if (err?.code === 'PROMPT_REQUIRED') return res.status(400).json({ message: req.t('errors.promptRequired'), code: 'PROMPT_REQUIRED' });
@@ -461,9 +482,18 @@ router.post('/sfx', authenticate, requireDailyCap('sfxGen'), sfxBalanceGate, asy
     const { buffer, mimeType, model, durationSeconds, requestedSeconds } = await audioService.generateSfx({
       userId, prompt, modelId, duration,
     });
+    // Held like /music.
+    const [holdId] = await generationHold.holdResults(userId, 'audio', [{
+      buffer, mimeType, prompt, model, intent: 'sfx', durationSeconds,
+    }], {
+      clientGone: generationHold.isClientGone(req, res),
+      turnId: req.body?.generationTurnId,
+      holdKey: req.body?.generationHoldKey,
+    });
     // As on /music: the delivered length, with the ask beside it.
     return res.json({
       audioBase64: buffer.toString('base64'), mimeType, model, durationSeconds, requestedSeconds,
+      ...(holdId ? { holdId } : {}),
     });
   } catch (err) {
     if (err?.code === 'PROMPT_REQUIRED') return res.status(400).json({ message: req.t('errors.promptRequired'), code: 'PROMPT_REQUIRED' });

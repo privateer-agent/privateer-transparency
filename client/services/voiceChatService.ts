@@ -1,3 +1,4 @@
+import type { TurnRequestFields } from './generationHoldAck';
 import { Platform } from 'react-native';
 import * as FileSystem from 'expo-file-system/legacy';
 import authService from './authService';
@@ -96,8 +97,13 @@ export const TTS_MAX_CHARS = 8000;
  */
 export async function synthesizeSpeechBytes(
   text: string,
-  opts: { modelId?: string; voice?: string; requireZdr?: boolean; allowNonZdrMedia?: boolean } = {},
-): Promise<{ audioBase64: string; mimeType: string; modelId: string; voice: string }> {
+  opts: {
+    modelId?: string; voice?: string; requireZdr?: boolean; allowNonZdrMedia?: boolean;
+    /** Ask the server to hold a sealed copy until the reading is filed
+     *  (generationHoldAck.beginLibraryHold). Read-aloud never passes this. */
+    hold?: TurnRequestFields | null;
+  } = {},
+): Promise<{ audioBase64: string; mimeType: string; modelId: string; voice: string; holdId?: string }> {
   const trimmed = (text || '').trim();
   if (!trimmed) throw new VoiceChatError(i18n.t('voice.errors.nothingToSpeak'), 'TTS_EMPTY');
 
@@ -116,7 +122,7 @@ export async function synthesizeSpeechBytes(
 
   const res = await authService.makeAuthenticatedRequest('/api/audio/speech', {
     method: 'POST',
-    body: JSON.stringify({ text: trimmed, ttsModelId: modelId, voice, requireZdr, allowNonZdrMedia }),
+    body: JSON.stringify({ text: trimmed, ttsModelId: modelId, voice, requireZdr, allowNonZdrMedia, ...(opts.hold ?? {}) }),
   });
   if (!res.ok) {
     const data = await res.json().catch(() => ({} as any));
@@ -138,7 +144,7 @@ export async function synthesizeSpeechBytes(
   const mimeType: string = data?.mimeType || 'audio/mpeg';
   if (!audioBase64) throw new VoiceChatError(i18n.t('voice.errors.ttsEmpty'), 'TTS_EMPTY');
 
-  return { audioBase64, mimeType, modelId, voice };
+  return { audioBase64, mimeType, modelId, voice, ...(typeof data?.holdId === 'string' ? { holdId: data.holdId } : {}) };
 }
 
 /**

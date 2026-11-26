@@ -504,6 +504,95 @@ deleting a result on the device deletes its bytes with it (`releaseMedia`). The
 honest limits are the ordinary ones — the account's own devices can read these files,
 and losing the master key loses them, like everything else.
 
+### Generation holds — a closed app no longer loses what it paid for, and not a carve-out
+
+A generation is billed the moment the provider returns it and handed back in the one
+HTTP response that asked for it. The app is the only party that can encrypt it under
+the master key, so an app that was closed, killed or offline by then used to lose an
+image or a track it had already paid for — and a chat lost the turn.
+
+Now, before answering, the server **seals each billed result** and parks the
+ciphertext as a `GenerationHold` row (`server/services/generationHold.js`). Two
+recipients, chosen by the request:
+
+- **Cloud backend → the account's published X25519 outbox key**
+  (`server/services/accountSeal.js`, the same construction as
+  `client/services/outboxSeal.ts`, pinned against it by
+  `server/test/generationHold.test.js`). Any of the account's apps can collect it.
+- **Local backend → a per-turn DEVICE key.** The app mints a fresh X25519 keypair for
+  the request, keeps the private half in its secure store, and sends only the public
+  half (`generationHoldKey`). Only that device can open the result. When it has
+  collected it — or the reply arrived normally — it deletes the private key, so any
+  copy still on the server is unreadable by anyone. No signature is involved and none
+  is needed: the server already saw the plaintext during inference; what matters is
+  that the private half never leaves the device. Nothing about a local chat (its id,
+  the user's message) is sent; where the result belongs stays on the device beside
+  the key. This is how §2's "local content doesn't rest on our servers" survives a
+  hold: nothing rests there that anyone but that one device can read, and only
+  until it is collected.
+
+**Chat turns go back into their chat.** A chat send carries a random
+`generationTurnId` and, for a cloud chat, a `generationRoute` — the chat id and, if it
+wasn't saved yet, the user's own message — **encrypted by the client under the master
+key** and copied onto the hold verbatim (the server refuses anything that isn't that
+`{iv,ct}` shape). A brand-new chat can't be named by the request that creates it, so
+its create call records the turn id (`Chat.generationTurnId`, random, no content) and
+the claim resolves it. The collector (`client/services/generationHoldService.ts`)
+groups a turn's images into one reply, writes the user's message first if it was
+never saved (unless the chat already ends with it), stores the images by where the
+chat lives, and appends the reply. A chat the user deleted, or a chat-less
+generation, goes to the Library. **Stop** cancels the turn's holds and refuses any
+that finish later (`POST /api/generation-holds/cancel`), so a stopped image is never
+resurrected. A banner says what came back and where.
+
+Covered:
+
+- **Chat image turns** (`/api/chat/stream`, `/api/chat/message`; cloud and local) —
+  back into their chat, or into their **graph node** for a chat inside one.
+- **Chat-less images** (`/api/chat/generate-image`, `/api/chat/edit-image`) and
+  **canvas prompts** on a chart — to the Library (a canvas node can't be re-created
+  at its position after the fact, but the picture isn't lost with it).
+- **Music, sound effects and one-shot speech** (`/api/audio/{music,sfx,speech}`),
+  from the Audio studio and Studio's generate sheet — to the Library. Read-aloud
+  never opts in, and a multi-part document reading isn't held (a held chunk would
+  file as a fragment).
+- **Video and 3D jobs** (`/api/chat/video-status/:jobId`,
+  `/api/media3d/models/:jobId`). These are polled: the poll that finds the job
+  finished settles the charge and hands the bytes back once, and every later poll
+  answers "done" with no bytes — so a lost response used to lose a paid clip or
+  mesh. The poll now opts in (a turn id derived from the job id, the same on every
+  poll and device; a local job adds a device key minted once per job) and the
+  result is held **by job id**, at most one hold per job (a re-delivery replaces
+  it). It is collected by the job's own recovery path — ChatScreen's and the graph
+  canvas's stranded-attachment checks, the Library video poller, the mesh poller —
+  through `/api/generation-holds/job/:jobId`, and dropped when a storageRef lands,
+  on `DELETE /api/chat/video-hold/:jobId`, or `DELETE .../job/:jobId`. Holds over
+  12MB are stored in 8MB `GenerationHoldChunk` slices (Mongo's document cap is
+  16MB), up to a 64MB ceiling. The **plaintext** opt-in video hold above still
+  exists and is collected second; with the sealed hold on by default it no longer
+  protects anything the sealed one doesn't, and is a candidate for retirement.
+
+**Not** held: ephemeral turns (they mean "leave no trace" — including ephemeral
+chats' videos), guests, read-aloud, and any request without a turn id — holding is
+**opt-in per request**, because a client that predates holds never acks, and holding
+its results would make every newer device file them twice. The agent CLI never
+opts in.
+
+Why this is not a carve-out:
+
+- **What the server SAW is unchanged** — inference produced the bytes in this process,
+  as it always has. What it **keeps** is ciphertext it has no key for; prompt, reply
+  text, title and media type are inside the sealed payload, and the row knows only
+  owner, coarse kind, size, timestamps, the random turn id, the client-encrypted
+  route, and (for device holds) a hash of the public key. On by default, with a
+  server kill switch (`GENERATION_HOLD_ENABLED=false`).
+- **Ack deletes; the 7-day Mongo TTL is the backstop.** A 90s grace window keeps a
+  fresh hold out of other devices' listings so the asking app can ack first; skipped
+  when the server can already see that app's socket closed. Claims are atomic leases.
+- **A refusal, never an eviction**, over the per-hold (12MB), pending-count (64) or
+  pending-byte (256MB) ceiling — the result is still delivered in the response.
+- **A password reset purges holds** (`accountReset.CONTENT_MODELS`).
+
 ### Voice preview clips — a shared cache, and not a carve-out
 
 The ▶ button beside each voice in the voice picker plays an audition clip served
