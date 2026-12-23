@@ -6,19 +6,27 @@
 
 ## Threat model
 
-Privateer encrypts your content: the server stores ciphertext only, and the
-encryption key never leaves the user's device. Even a full server compromise
-yields no readable user content. (Three opt-in exceptions scope this: **Harbor**
-hosted agents, which are **live** and process content inside an attested enclave on
-our infrastructure, **"Finish replies in the cloud"**, and **"Keep finished videos
-briefly in the cloud"** — all below.)
+Privateer encrypts what it stores: the server keeps ciphertext only, and the encryption
+key never leaves the user's device, so a copy of the database and file storage yields no
+readable user content. (Exceptions: pictures generated in chat by builds from before
+2026-12-09, stored readable; **"Finish replies in the cloud"** and **"Keep finished videos
+briefly in the cloud"**, opt-in, below; and **Harbor** hosted agents, designed below but
+not running yet.)
+
+**A live conversation is different.** On the ordinary path the prompt and the reply pass
+through our server readable while the model is answering. They aren't stored, but whoever
+controls the running server at that moment could read them. Only a **sealed** turn, which
+the device encrypts to an enclave it has checked, is closed to us.
 
 What this protects against:
-- Server compromise (DB dump, S3 access, server-side code execution).
-- Privateer employees and operators.
-- Network observers (TLS plus E2EE).
+- A stolen copy of what we store (DB dump, S3 access), including by our own staff.
+- Network observers (TLS, plus client-side encryption for stored content).
 
-What this does **not** protect against:
+What it does **not** protect against on the ordinary path:
+- Someone running code on our server, or an operator who changed it, reading
+  conversations as they happen.
+
+What it does **not** protect against on any path:
 - Compromise of the user's device or wallet.
 - Exposure during AI inference. The plaintext message and response transit
   the inference provider (OpenRouter) for model execution. We use Zero Data

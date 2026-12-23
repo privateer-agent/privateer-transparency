@@ -17,7 +17,7 @@ Coordinated disclosure is appreciated; we're happy to credit you once a fix ship
 
 ## In scope
 
-This repo is the **trust boundary** of an end-to-end-encrypted app. The highest-value
+This repo is the **trust boundary** of an app that encrypts stored content on the device. The highest-value
 reports concern:
 
 - **Cryptography** — key derivation (Argon2id / HKDF), master-key wrap/unwrap, the
@@ -35,7 +35,9 @@ reports concern:
 
 This is an **excerpt**, not a runnable application. Reports that depend on the omitted
 closed components (billing, entitlement, infra) or on this excerpt "not compiling" are
-out of scope — those modules never touch plaintext. Findings about deliberately stubbed
+out of scope — those modules never touch message content. The relay that connects the
+app to an agent isn't mirrored yet and does carry content readable: **reports about it are in
+scope**. Findings about deliberately stubbed
 `TRANSPARENCY REPO OMISSION` blocks are also out of scope.
 
 ## A note on recovery

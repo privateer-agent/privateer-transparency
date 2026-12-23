@@ -1,7 +1,7 @@
 # Privateer — Verify Us, Don't Trust Us
 
-**Privateer** ([privateer.pro](https://privateer.pro)) is an end-to-end-encrypted AI
-chat app. This repository is the **transparency mirror** of Privateer's *privacy trust
+**Privateer** ([privateer.pro](https://privateer.pro)) is an AI chat and agent
+app that encrypts what you store with it on your own device. This repository is the **transparency mirror** of Privateer's *privacy trust
 boundary* — the exact code that defines our privacy guarantee — published so anyone can
 audit the claim instead of taking our word for it.
 
@@ -14,18 +14,41 @@ audit the claim instead of taking our word for it.
    has one 32-byte AES-256 master key, generated client-side, wrapped by a key derived
    locally from your password (Argon2id) or your Solana wallet signature (HKDF). The
    server only ever receives the *wrapped* blob — never the key, never the password.
-2. **The server stores and forwards ciphertext only.** It cannot read your messages,
-   titles, images, or memories even under full compromise. The content models and routes
-   here show every persisted field is an `encrypted*` field.
-3. **AI inference is routed to Zero-Data-Retention providers.** Prompts are plaintext for
-   the few seconds a model needs to run, at the inference provider — never written to our
-   database in plaintext. The inference layer here shows how requests are pinned to ZDR
+2. **The server stores your content only as ciphertext.** Someone who copied our database
+   and file storage could not read your messages, titles or memories. The content
+   models and routes here show every persisted field is an `encrypted*` field.
+   (Pictures generated in chat by app builds from before December 2026 were stored
+   readable, and those files still are.)
+3. **AI inference is routed to Zero-Data-Retention providers.** An ordinary
+   prompt **passes through our server readable** on its way to the provider, and the reply
+   comes back the same way. We don't write either to our database in plaintext, but
+   whoever controls that server while a reply is being written could read it. See the
+   next section. The inference layer here shows how requests are pinned to ZDR
    providers and how confidential-compute (TEE) models are attested. **Three surfaces sit
    outside that default and are listed below** — read them before you trust the headline.
 
 There is **no password recovery**. Forgetting your password/wallet means the data is
 permanently unreadable — including to us. That is the cost of real E2EE, and it's by
 design.
+
+### What our server can read
+
+This page used to say our server could not read your messages "even under full
+compromise", and that it "never decrypts content at all". That is true of what we store.
+It is not true of a conversation while it is happening, and we have corrected it.
+
+| | Can our server read it? |
+|---|---|
+| Saved chats, titles, memories, files | No, except the older generated pictures noted above |
+| An ordinary chat, while the reply is being written | **Yes, in passing.** Not stored |
+| A **sealed** chat (web app, signed in, on confidential models that support it) | No. It is encrypted on your device to an enclave your device has checked. We see the model, sizes, timing and usage |
+| The same models in the phone and desktop apps' chats | **Yes, in passing.** Sealing isn't switched on there yet |
+| The terminal agent, with your own provider key | No, it doesn't pass through us |
+| Driving an agent from the app | **Yes, in passing.** The relay carries its activity readable and doesn't store it. Your prompts are signed by your account, so the relay can't make up its own |
+
+Two limits of this repository belong here too. It does not yet include the relay or the
+sealed-mode code, and nothing here proves that the server we run was built from these
+files. You are checking the design and the code we publish, not the running machine.
 
 ### The carve-outs, stated plainly
 
@@ -36,12 +59,12 @@ mirrored here too — the code, not just the prose. All three are specified in
 - **"Finish replies in the cloud" — opt-in, off by default.** If you turn it on and the
   app is killed mid-reply, the server holds that finished reply so you don't lose it.
   That hold is **plaintext at rest on our servers**, in Redis only (never Mongo/S3),
-  under a short TTL, deleted the moment your app picks it up. Off = the absolute
-  guarantee holds. Read [`server/services/pendingReplyStore.js`](server/services/pendingReplyStore.js)
+  under a short TTL, deleted the moment your app picks it up. Off = nothing
+  is held. Read [`server/services/pendingReplyStore.js`](server/services/pendingReplyStore.js)
   and [`client/services/pendingReplyService.ts`](client/services/pendingReplyService.ts)
   and hold us to the bounds in them.
-- **Harbor hosted agents — opt-in.** A Harbor agent runs on **our** infrastructure, so
-  its plaintext is processed there by design. What we claim is narrower than "we can't
+- **Harbor hosted agents — not running yet.** When it ships, opt-in, a Harbor agent will
+  run on **our** infrastructure, so its plaintext is processed there by design. What we will claim is narrower than "we can't
   process it": it runs inside an AMD SEV-SNP confidential VM whose launch measurement and
   identity key your app attests, so we can't read *into* the enclave. That claim is worth
   exactly as much as the verifier, which is why the verifier is here —
@@ -55,17 +78,17 @@ mirrored here too — the code, not just the prose. All three are specified in
   point of generation. Treat a music prompt as public. See `generateMusic` in
   [`server/services/audioService.js`](server/services/audioService.js).
 
-### Why our model is a step beyond enclave attestation
+### How this compares with enclave-only designs
 
 Some excellent privacy-AI products (Maple/OpenSecret, Confer) decrypt your data
 server-side *inside an attested secure enclave*, and open-source the enclave code so you
-can verify it. **In the default app, Privateer's server never decrypts content at all** —
-there is no server-side plaintext to attest away. Our equivalent of "the enclave" is the
-client-side crypto + the wire format + the inference routing in this repo.
+can verify it. For **stored** content Privateer needs no such enclave: the key never leaves
+your device, so there is nothing on the server to decrypt. For **live** conversations those
+designs are stronger than our ordinary chat path, which passes through our server
+readable. Sealed chats close that gap where they are available.
 
-The honest qualifier: that is the *default*, not a law of the system. Opt into Harbor and
-your agent's plaintext is processed on our infrastructure, and we fall back to exactly the
-enclave-attestation argument above — which is why Harbor's verifier is mirrored here and
+Harbor, when it ships, will process an agent's plaintext on our infrastructure and rely on
+exactly the enclave-attestation argument above — which is why Harbor's verifier is mirrored here and
 why it re-checks AMD's chain on your device instead of taking our word for it.
 
 ## What's in this repo
@@ -94,12 +117,13 @@ why it re-checks AMD's chain on your device instead of taking our word for it.
 This is an **excerpt, not a runnable build.** Keeping the trust boundary *small* is the
 whole point — the less code that touches plaintext, the easier the privacy claim is to
 verify. The following are part of Privateer's closed codebase because they only ever see
-**ciphertext, account IDs, and metadata** — opening them adds risk with zero
-auditability gain (this mirrors what Maple/OpenSecret and Proton's Lumo keep closed):
+**account IDs and metadata** (this mirrors what Maple/OpenSecret and Proton's Lumo keep closed):
 
 - **Billing / payments** — Stripe, Solana RPC proxy, top-ups, price oracles, markup logic.
 - **Subscription / entitlement** — tiers, credit accounting, quota enforcement.
 - **Account / infra** — rate limiting, Redis, email, object storage wiring, deploy config.
+- **The relay between the app and your agents** is also not here yet. It does carry content
+  (see the table above), so it belongs here.
 - **All secrets** — never published. `process.env.*` references here are variable *names*
   only (see [`.env.example`](.env.example)); values live in our deployment environment.
 
